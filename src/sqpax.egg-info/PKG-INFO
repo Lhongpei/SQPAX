@@ -1,0 +1,290 @@
+Metadata-Version: 2.4
+Name: sqpax
+Version: 0.1.0
+Summary: Sequential Quadratic Programming with JAX - L-BFGS and Exact Hessian support
+Author-email: User <user@example.com>
+License: MIT
+Project-URL: Homepage, https://github.com/user/sqpax
+Project-URL: Repository, https://github.com/user/sqpax
+Keywords: optimization,SQP,nonlinear programming,JAX,L-BFGS
+Classifier: Development Status :: 3 - Alpha
+Classifier: Intended Audience :: Science/Research
+Classifier: Topic :: Scientific/Engineering :: Mathematics
+Classifier: License :: OSI Approved :: MIT License
+Classifier: Programming Language :: Python :: 3
+Classifier: Programming Language :: Python :: 3.8
+Classifier: Programming Language :: Python :: 3.9
+Classifier: Programming Language :: Python :: 3.10
+Classifier: Programming Language :: Python :: 3.11
+Classifier: Programming Language :: Python :: 3.12
+Requires-Python: >=3.8
+Description-Content-Type: text/markdown
+Requires-Dist: jax>=0.4.0
+Requires-Dist: jaxlib>=0.4.0
+Requires-Dist: numpy>=1.20.0
+Requires-Dist: scipy>=1.7.0
+Provides-Extra: pdhcg
+Requires-Dist: pdhcg>=0.1.0; extra == "pdhcg"
+Provides-Extra: dev
+Requires-Dist: pytest>=6.0; extra == "dev"
+Requires-Dist: pytest-cov; extra == "dev"
+Requires-Dist: black; extra == "dev"
+Requires-Dist: isort; extra == "dev"
+Requires-Dist: mypy; extra == "dev"
+Provides-Extra: docs
+Requires-Dist: mkdocs; extra == "docs"
+Requires-Dist: mkdocs-material; extra == "docs"
+
+# PDHCG-SQP
+
+[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+An industrial-grade **Sequential Quadratic Programming (SQP)** solver built with JAX and PDHCG.
+
+## Features
+
+- **L-BFGS Hessian Approximation**: Memory-efficient Hessian approximation with Powell damping (default)
+- **Exact Hessian Option**: Full Lagrangian Hessian computation for small problems
+- **PDHCG Integration**: GPU-accelerated inner QP solver for extreme-scale problems
+- **Sparse Jacobians**: Graph coloring-based sparse Jacobian computation
+- **Industrial-Grade Algorithms**:
+  - Filter line search (Fletcher & Leyffer)
+  - Augmented Lagrangian merit functions
+  - Trust region support
+  - Warm starting
+- **JAX-Native**: JIT compilation, automatic differentiation, GPU/TPU support
+
+## Installation
+
+```bash
+# Install from source
+pip install -e .
+
+# Or install with development dependencies
+pip install -e ".[dev]"
+```
+
+### Requirements
+
+- Python >= 3.8
+- JAX >= 0.4.0
+- PDHCG >= 0.1.0
+- NumPy, SciPy
+
+## Quick Start
+
+```python
+import jax.numpy as jnp
+import scipy.sparse as sp
+from pdhcg_sqp import SQP
+
+# Define your problem
+def objective(x):
+    return (x[0] - 1.0)**2 + (x[1] - 2.5)**2
+
+def constraints(x):
+    return jnp.array([x[0] + x[1] - 3.0])  # x + y = 3
+
+# Sparsity pattern of constraint Jacobian
+J_pattern = sp.csc_matrix([[1.0, 1.0]])
+
+# Create solver
+solver = SQP(
+    objective, constraints, J_pattern,
+    n_vars=2, n_constrs=1
+)
+
+# Solve
+x0 = jnp.array([0.0, 0.0])
+result = solver.solve(x0)
+
+print(f"Solution: {result.x}")
+print(f"Objective: {result.obj_val}")
+print(f"Iterations: {result.n_iter}")
+```
+
+## Algorithm Details
+
+### SQP Framework
+
+The solver implements the classical SQP method:
+
+1. **Form QP Subproblem**:
+   ```
+   minimize    1/2 d^T H d + ∇f^T d
+   subject to  J d + c = 0
+   ```
+
+2. **Solve QP** using PDHCG (GPU-accelerated)
+
+3. **Line Search**: Filter or merit-function based
+
+4. **Update**: Take step and update Hessian approximation
+
+### L-BFGS Hessian Approximation
+
+The default solver uses Limited-memory BFGS with Powell damping:
+
+```python
+from pdhcg_sqp import SQP
+
+solver = SQP(
+    obj_func, constr_func, J_pattern,
+    n_vars=1000, n_constrs=100,
+    lbfgs_memory=10  # Memory size
+)
+```
+
+Advantages:
+- O(n × m) memory (m = memory size, typically 5-20)
+- No explicit Hessian computation
+- Maintains positive definiteness via Powell damping
+
+### Full Hessian Version
+
+For small problems or when exact curvature is needed:
+
+```python
+from pdhcg_sqp import SQPFullHessian
+
+solver = SQPFullHessian(
+    obj_func, constr_func, J_pattern,
+    n_vars=10, n_constrs=5,
+    hessian_regularization=1e-8
+)
+```
+
+### Sparse Jacobian Computation
+
+Automatic sparse Jacobian using graph coloring:
+
+```python
+from pdhcg_sqp.sparse import SparseJacobianCalculator
+
+# Pre-compute coloring (offline)
+calc = SparseJacobianCalculator(J_pattern, n_constrs)
+
+# Online computation (fast)
+J = calc.compute(constr_func, x)
+```
+
+Compression ratio depends on problem structure:
+- Dense: 1x (no compression)
+- Banded: ~bandwidth
+- Block diagonal: ~block size
+
+## Advanced Usage
+
+### Custom Line Search
+
+```python
+from pdhcg_sqp import SQP
+
+solver = SQP(
+    obj_func, constr_func, J_pattern,
+    n_vars=100, n_constrs=10,
+    use_filter=True,  # Use filter line search
+    # or use_filter=False for merit function
+)
+```
+
+### Warm Starting
+
+```python
+# First solve
+result1 = solver.solve(x0)
+
+# Modify problem slightly...
+
+# Second solve with warm start
+# (automatic if solver instance reused)
+result2 = solver.solve(x0)
+```
+
+### Tuning Convergence
+
+```python
+solver = SQP(
+    obj_func, constr_func, J_pattern,
+    n_vars=1000, n_constrs=100,
+    # Convergence tolerances
+    tol_grad=1e-6,      # KKT gradient tolerance
+    tol_constr=1e-6,    # Constraint violation tolerance
+    tol_step=1e-10,     # Step size tolerance
+    max_iter=300,       # Maximum iterations
+    # QP solver settings
+    qp_opt_tol=1e-6,
+    qp_feas_tol=1e-6,
+)
+```
+
+### Logging Control
+
+```python
+from pdhcg_sqp.utils import LogLevel
+
+solver = SQP(
+    ..., 
+    log_level=LogLevel.ITERATIONS  # SUMMARY, ITERATIONS, DETAILED
+)
+```
+
+## API Reference
+
+### Main Classes
+
+#### `SQP`
+Main solver with L-BFGS Hessian approximation.
+
+**Constructor Parameters:**
+- `obj_func`: Objective function (JAX-traceable)
+- `constr_func`: Constraint function (JAX-traceable)
+- `J_pattern`: Sparsity pattern (scipy.sparse)
+- `n_vars`, `n_constrs`: Problem dimensions
+- `lbfgs_memory`: L-BFGS history size (default: 10)
+- `use_filter`: Use filter line search (default: True)
+- `use_warm_start`: Enable warm starting (default: True)
+
+#### `SQPFullHessian`
+Alternative solver with exact Hessian computation.
+
+**Constructor Parameters:**
+- `use_sparse_hessian`: Store Hessian in sparse format
+- `hessian_regularization`: Regularization for PD
+
+#### `SQPResult`
+Solution container with fields:
+- `x`: Final solution
+- `lambda_eq`: Equality multipliers
+- `success`: Convergence status
+- `n_iter`: Iteration count
+- `obj_val`, `grad_norm`, `constr_norm`: Final metrics
+- `history`: Convergence history
+
+## Examples
+
+See `examples/` directory:
+- `test_simple.py`: Basic examples and tests
+
+## References
+
+- Nocedal, J., & Wright, S. J. (2006). Numerical Optimization. Springer.
+- Fletcher, R., & Leyffer, S. (2002). Nonlinear programming without a penalty function.
+- Gebremedhin et al. (2005). What color is your Jacobian?
+
+## License
+
+MIT License - see LICENSE file.
+
+## Citation
+
+If you use PDHCG-SQP in your research, please cite:
+
+```bibtex
+@software{pdhcg_sqp,
+  title={PDHCG-SQP: A JAX-based Sequential Quadratic Programming Solver},
+  year={2024},
+  url={https://github.com/user/pdhcg-sqp}
+}
+```
