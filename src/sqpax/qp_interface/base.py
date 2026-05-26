@@ -16,19 +16,29 @@ import scipy.sparse as sp
 class QPProblem:
     """
     Standard QP subproblem from SQP.
-    
+
     minimize    1/2 d^T H d + g^T d
     subject to  A d + c = 0
                 d_lb <= d <= d_ub
+
+    Hessian H may be supplied in any of three equivalent forms:
+      • H           — dense ndarray (preferred by DirectKKTSolver)
+      • H_sparse    — scipy.sparse CSC (used by PDHCG / OSQP as Q)
+      • (H_sparse=σI as Q, H_low_rank=R, H_low_rank_middle=D)
+                    — PDHCG-II Q + Rᵀ D R interface, R is (k, n), D is (k, k)
+                      or length-k vector for diagonal D. Allows O(nk + k²)
+                      storage instead of O(n²) for L-BFGS-style Hessians.
+    Backends pick the cheapest representation they understand and ignore the rest.
     """
-    H: Optional[np.ndarray]           # Dense Hessian (n, n) or None
-    H_sparse: Optional[sp.spmatrix]   # Sparse Hessian or None
-    H_low_rank: Optional[np.ndarray]  # Low-rank term for L-BFGS (k, n)
-    g: np.ndarray                     # Gradient (n,)
-    A: sp.spmatrix                    # Constraint Jacobian (m, n) - sparse
-    c: np.ndarray                     # Constraint values (m,)
-    d_lb: Optional[np.ndarray] = None # Lower bounds (n,)
-    d_ub: Optional[np.ndarray] = None # Upper bounds (n,)
+    H: Optional[np.ndarray]                       # Dense Hessian (n, n) or None
+    H_sparse: Optional[sp.spmatrix]               # Sparse Hessian / Q part
+    H_low_rank: Optional[np.ndarray]              # R  (k, n) for low-rank correction
+    g: np.ndarray                                 # Gradient (n,)
+    A: sp.spmatrix                                # Constraint Jacobian (m, n) - sparse
+    c: np.ndarray                                 # Constraint values (m,)
+    d_lb: Optional[np.ndarray] = None             # Lower bounds (n,)
+    d_ub: Optional[np.ndarray] = None             # Upper bounds (n,)
+    H_low_rank_middle: Optional[np.ndarray] = None  # D  (k, k) or length-k vector
     
     def __post_init__(self):
         """Ensure arrays are float64."""
@@ -40,13 +50,20 @@ class QPProblem:
 
 @dataclass
 class QPSolution:
-    """Solution to QP subproblem."""
-    d: np.ndarray                     # Search direction (n,)
-    lambda_eq: np.ndarray             # Equality multipliers (m,)
+    """Solution to QP subproblem.
+
+    z_L, z_U are bound multipliers if the backend exposes them; None when
+    the backend only returns equality duals (caller will reconstruct from
+    the active set, see sqpax.core.kkt.reconstruct_bound_multipliers).
+    """
+    d: np.ndarray                          # Search direction (n,)
+    lambda_eq: np.ndarray                  # Equality multipliers (m,)
     converged: bool = True
     iterations: int = 0
     solve_time: float = 0.0
     message: str = ""
+    z_L: Optional[np.ndarray] = None       # Lower-bound multipliers (n,) ≥ 0
+    z_U: Optional[np.ndarray] = None       # Upper-bound multipliers (n,) ≥ 0
 
 
 class QPSolverInterface(ABC):

@@ -51,22 +51,42 @@ class DampedLBFGS:
         self,
         n: int,
         memory_size: int = 10,
-        damping_factor: float = 0.2
+        damping_factor: float = 0.2,
+        skip_threshold: float = 1e-8,
     ):
+        """
+        Parameters
+        ----------
+        n : int
+            Problem dimension.
+        memory_size : int, default=10
+            Number of (s, y) pairs stored.
+        damping_factor : float, default=0.2
+            Powell damping coefficient θ ∈ (0, 0.5).
+        skip_threshold : float, default=1e-8
+            SNOPT-style: skip the update entirely (no damping) when
+            |sᵀy| < skip_threshold · ‖s‖ · ‖y‖. Prevents accumulating
+            near-degenerate curvature pairs.
+        """
         self.n = n
         self.memory_size = memory_size
         self.damping_factor = damping_factor
+        self.skip_threshold = skip_threshold
         self.state: Optional[LBFGSState] = None
+        # Diagnostics: how many updates were skipped vs damped vs accepted.
+        self._stats = {'accepted': 0, 'damped': 0, 'skipped': 0, 'resets': 0}
         self._reset()
     
     def _reset(self):
-        """Initialize/reset the L-BFGS state."""
+        """Initialize/reset the L-BFGS state (drop all (s, y) history)."""
         self.state = LBFGSState(
             s_history=[],
             y_history=[],
             rho_history=[],
             gamma=1.0
         )
+        if hasattr(self, '_stats'):
+            self._stats['resets'] += 1
     
     def update(
         self,
@@ -93,19 +113,28 @@ class DampedLBFGS:
         """
         s = np.asarray(s).flatten()
         y = np.asarray(y).flatten()
-        
+
         if s.shape[0] != self.n or y.shape[0] != self.n:
             raise ValueError(f"Dimension mismatch: s.shape={s.shape}, y.shape={y.shape}, n={self.n}")
-        
-        # Compute s^T y and s^T B s (approximated by ||s||^2 / gamma)
+
+        # SNOPT-style skip: too small relative curvature → drop this update.
+        # Catches degenerate (s, y) pairs that would pollute the compact form
+        # even with Powell damping. Threshold scaled by ‖s‖·‖y‖ so it's
+        # invariant to problem scale.
+        s_norm = float(np.linalg.norm(s))
+        y_norm = float(np.linalg.norm(y))
         sy = float(np.dot(s, y))
-        
+        if abs(sy) < self.skip_threshold * s_norm * y_norm:
+            self._stats['skipped'] += 1
+            return False
+
         # Powell damping: modify y to ensure sufficient curvature
+        damped = False
         if not skip_check and self.state.memory_size > 0:
             # Compute B_k @ s using current L-BFGS approximation
             Bs = self.apply_H(s)
             sBs = float(np.dot(s, Bs))
-            
+
             # Powell's damping condition
             if sy < self.damping_factor * sBs:
                 # Apply damping
@@ -113,10 +142,16 @@ class DampedLBFGS:
                 y_damped = theta * y + (1 - theta) * Bs
                 sy = float(np.dot(s, y_damped))
                 y = y_damped
-        
+                damped = True
+
         # Skip update if curvature is still not positive
         if sy <= 1e-10:
+            self._stats['skipped'] += 1
             return False
+        if damped:
+            self._stats['damped'] += 1
+        else:
+            self._stats['accepted'] += 1
         
         # Add to history
         rho = 1.0 / sy
@@ -211,12 +246,16 @@ class DampedLBFGS:
     
     def get_dense_H(self) -> np.ndarray:
         """
-        Get dense Hessian approximation (for debugging/small problems).
-        
+        Get dense INVERSE Hessian approximation H ≈ (∇²L)^{-1}.
+
+        WARNING: this is the inverse Hessian (what the two-loop recursion
+        natively computes). For SQP QP subproblems you almost always want
+        the direct Hessian B = H^{-1}; use `get_dense_B()` instead.
+
         Returns
         -------
         np.ndarray
-            Dense n x n Hessian approximation matrix.
+            Dense n x n inverse-Hessian approximation matrix.
         """
         H = np.zeros((self.n, self.n))
         for i in range(self.n):
@@ -224,6 +263,125 @@ class DampedLBFGS:
             e_i[i] = 1.0
             H[:, i] = self.apply_H(e_i)
         return H
+
+    def get_compact_form(self):
+        """Return (σ, R, D) so that B = σ·I + Rᵀ D R where R is (2m, n), D is (2m, 2m).
+
+        This is the Byrd–Nocedal–Schnabel (1994) compact direct form rewritten
+        for the Q + Rᵀ D R interface PDHCG-II accepts. Avoids materializing
+        a dense n×n matrix when n is large.
+
+        Construction (with σ = 1/γ, W = [σS | Y] of shape n×2m):
+            B = σI − W·M⁻¹·Wᵀ
+              = σI + (Wᵀ)ᵀ · (−M⁻¹) · (Wᵀ)
+            ⇒  R = Wᵀ           shape (2m, n)
+               D = −M⁻¹         shape (2m, 2m), symmetric indefinite
+            where
+               M = [[ σ Sᵀ S, L      ],
+                    [   Lᵀ,   −D_sy  ]]
+               L  = strict_lower(Sᵀ Y),
+               D_sy = diag(sᵢᵀ yᵢ).
+
+        Returns
+        -------
+        sigma : float
+        R     : np.ndarray, shape (2m, n)   — None if no history
+        D     : np.ndarray, shape (2m, 2m) — None if no history
+        """
+        state = self.state
+        m = state.memory_size
+        sigma = 1.0 / max(state.gamma, 1e-16)
+        if m == 0:
+            return sigma, None, None
+
+        S = np.column_stack(state.s_history)           # n × m
+        Y = np.column_stack(state.y_history)           # n × m
+
+        SY = S.T @ Y                                   # m × m
+        L = np.tril(SY, k=-1)
+        D_sy = np.diag(np.diag(SY))
+        STS = S.T @ S
+
+        M_inner = np.block([
+            [sigma * STS, L     ],
+            [L.T,         -D_sy ]
+        ])
+
+        try:
+            M_inv = np.linalg.inv(M_inner)
+        except np.linalg.LinAlgError:
+            M_inv = np.linalg.pinv(M_inner)
+
+        # B = σI − W M⁻¹ Wᵀ = σI + (Wᵀ)ᵀ (−M⁻¹) (Wᵀ)
+        W = np.hstack([sigma * S, Y])                  # n × 2m
+        R = W.T                                        # 2m × n   ← shape PDHCG wants
+        D = -M_inv
+        D = 0.5 * (D + D.T)                            # symmetrize away roundoff
+
+        return sigma, R, D
+
+    def get_dense_B(self) -> np.ndarray:
+        """
+        Get dense DIRECT Hessian approximation B ≈ ∇²L.
+
+        Uses the Byrd–Nocedal–Schnabel (1994) compact representation
+        of the direct BFGS update:
+
+            B = σ I - [σ S | Y] · M⁻¹ · [σ S | Y]ᵀ
+
+        where
+            σ = 1 / γ                                   (initial B₀ = σ I)
+            M = [[ σ Sᵀ S ,   L  ],
+                 [   Lᵀ   , -D_sy ]]
+            L  = strict_lower(Sᵀ Y)
+            D_sy = diag(sᵢᵀ yᵢ)
+
+        Cost: O(n² m + n m² + m³). Suitable for n up to a few thousand.
+        For larger problems, switch to the Q + R M Rᵀ low-rank interface
+        and avoid materializing B.
+
+        Returns
+        -------
+        np.ndarray
+            Dense, symmetric, positive-definite (under Powell damping)
+            n x n direct Hessian approximation.
+        """
+        state = self.state
+        m = state.memory_size
+
+        # B₀ = σ I where σ = 1/γ (so B₀ = H₀⁻¹)
+        sigma = 1.0 / max(state.gamma, 1e-16)
+
+        if m == 0:
+            return sigma * np.eye(self.n)
+
+        S = np.column_stack(state.s_history)          # (n, m)
+        Y = np.column_stack(state.y_history)          # (n, m)
+
+        SY = S.T @ Y                                  # (m, m)
+        L = np.tril(SY, k=-1)                         # strict lower
+        D_sy = np.diag(np.diag(SY))                   # diag(sᵢᵀyᵢ)
+        STS = S.T @ S                                 # (m, m)
+
+        # Inner 2m × 2m symmetric indefinite matrix
+        M_inner = np.block([
+            [sigma * STS, L     ],
+            [L.T,         -D_sy ]
+        ])
+
+        # W = [σS | Y] of shape (n, 2m)
+        W = np.hstack([sigma * S, Y])
+
+        # Solve M_inner X = Wᵀ; fall back to pinv if near-singular
+        try:
+            X = np.linalg.solve(M_inner, W.T)
+        except np.linalg.LinAlgError:
+            X = np.linalg.pinv(M_inner) @ W.T
+
+        B = sigma * np.eye(self.n) - W @ X
+
+        # Symmetrize to kill roundoff asymmetry
+        return 0.5 * (B + B.T)
     
     def to_sparse_operator(self):
         """
